@@ -11,7 +11,7 @@ concurrent requests from several processes.
 | System design document | [docs/system-design.md](docs/system-design.md) |
 | Working code | This repository: a Node.js 26 REST API in TypeScript, with a persistent SQLite database and **no runtime dependencies** |
 | Client stub | A cURL walkthrough in [scripts/demo.sh](scripts/demo.sh) and the request examples below |
-| Tests | 54 automated tests: `npm test` |
+| Tests | 56 automated tests: `npm test` |
 | AI collaboration narrative | [Below](#ai-collaboration-narrative) |
 
 ## What it does
@@ -24,7 +24,7 @@ concurrent requests from several processes.
 - **Makes retries safe** with an `Idempotency-Key` header, and supports idempotent **cancellation**.
 - **Never double-books** a technician, a bay or a vehicle: bookings are serialised, and database triggers reject any
   overlapping write ([design, section 6](docs/system-design.md#6-consistency-under-concurrency)).
-- **Is observable:** JSON logs correlated by trace id, Prometheus metrics and health checks.
+- **Is observable:** JSON logs correlated by trace id, Prometheus metrics and a liveness probe.
 
 ## Build, run and test
 
@@ -33,14 +33,14 @@ TypeScript execution — e.g. `nvm install 26`), so nothing else is needed to ru
 
 ```bash
 npm start            # the API on http://localhost:5080
-npm test             # 54 tests
-npm ci && npm run typecheck   # strict type-check: installs TypeScript, the only (dev) dependency
+npm test             # 56 tests
+npm ci && npm run typecheck   # strict type-check; installs the two dev dependencies, TypeScript and Node's types
 ```
 
 | URL | What |
 |---|---|
 | http://localhost:5080/api/v1/... | The API, below |
-| http://localhost:5080/health/live, /health/ready | Liveness and readiness probes |
+| http://localhost:5080/health/live | Liveness probe |
 | http://localhost:5080/metrics | Prometheus metrics |
 
 The first start creates `data/scheduler.db`, creates the schema and loads the [sample data](#sample-data). Delete
@@ -50,8 +50,8 @@ With the API running, `./scripts/demo.sh` (bash and curl: Linux, macOS or Git Ba
 availability, a booking, an idempotent retry, a conflict with suggestions, a cancellation, a rebooking and the
 resulting metrics. It books tomorrow in Ho Chi Minh City and cancels what it booked, so it can run again at any time.
 
-The **54 tests** are 9 unit tests of the pure scheduling rules (intervals, opening hours across time zones and
-daylight saving, allocation policy, slot search) and 45 tests that start the real HTTP server against a temporary
+The **56 tests** are 9 unit tests of the pure scheduling rules (intervals, opening hours across time zones and
+daylight saving, allocation policy, slot search) and 47 tests that start the real HTTP server against a temporary
 SQLite database with a controllable clock. Among them:
 
 - a **race test** that fires 12 parallel bookings at a slot where only 3 technician-and-bay pairs exist, and expects
@@ -60,7 +60,8 @@ SQLite database with a controllable clock. Among them:
   while a booking reads what is free, no other connection can write;
 - tests that write straight to the database to prove the triggers and CHECK constraints reject bad rows.
 
-CI runs the type-check and the tests on every push ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+CI runs the type-check and the tests on every push to `main` and on pull requests
+([.github/workflows/ci.yml](.github/workflows/ci.yml)).
 
 ## API
 
@@ -143,16 +144,15 @@ Saigon has three technicians (one EV-certified) and four bays: two plain lifts, 
 | `PORT` | `5080` | HTTP port |
 | `DB_PATH` | `data/scheduler.db` | SQLite file; created, given the schema and seeded with the sample data on first use |
 
-The scheduling rules are defaults in [src/scheduler.ts](src/scheduler.ts) (`defaultSchedulingOptions`) and can be
-overridden through `createApp`: 30 minutes' notice, bookings up to 90 days ahead, a 15-minute grid, and up to three
-suggestions from the next seven days. A booking waits up to 5 seconds for another process's write lock before the API
-answers `503`.
+The scheduling rules are constants at the top of [src/scheduler.ts](src/scheduler.ts): 30 minutes' notice, bookings
+up to 90 days ahead, a 15-minute grid, and up to three suggestions from the next seven days. A booking waits up to 5
+seconds for another process's write lock before the API answers `503`.
 
 ## Observability
 
-- **Logs:** one JSON object per line on stdout, each with the request's `traceId`. Business events have stable ids:
-  1001 booked, 1002 rejected (with reason), 1003 idempotent replay, 1004 the database backstop rejected an overlap (an
-  error worth paging on), 1005 cancelled. No personal data.
+- **Logs:** one JSON object per line on stdout. Every entry written while a request is handled carries its `traceId`,
+  the business events included. Those have stable ids: 1001 booked, 1002 rejected (with reason), 1003 idempotent
+  replay, 1004 the database backstop rejected an overlap (an error worth paging on), 1005 cancelled. No personal data.
 - **Metrics** at `/metrics`, in the Prometheus text format: `scheduler_bookings_total{outcome,reason}`, the
   `scheduler_booking_duration_seconds` histogram and `scheduler_cancellations_total`.
 - **Correlation:** a W3C `traceparent` header is continued; otherwise each request gets a new trace id. Every response
@@ -205,12 +205,14 @@ proven, not trusted.
 | First full test run | It hung. Node's default test discovery also ran the fixture that starts a second server process, which never exits. The test script now names its test files |
 | **Mutation runs** | The first two-process race caught a deferred `BEGIN` (instead of `BEGIN IMMEDIATE`) in only 2 of 3 runs, because whether two processes' bookings overlap is down to timing. I widened the race and added a deterministic test of the lock itself, which fails in 5 of 5 runs for both a deferred transaction and no transaction (section 6) |
 | Live demo run | The whole cURL story against a running server: `201`, an idempotent replay, a `409` with suggestions, cancellation, rebooking and metrics |
+| **Independent review** (a review agent told to find problems, not approve) | One request such as `GET //host:99999/x` crashed the whole server: the URL was parsed outside the error handling, so the rejection went unhandled. Business-event logs, including the paging one, had no trace id. The idempotency re-check inside the transaction, which matters across processes, ran in no test. And four things nothing needed: a scheduling override, a seeding switch, an index and a readiness probe that could not fail. All fixed or deleted. Each new test was checked to fail with its bug put back |
 
 ### Ensuring final quality
 
-- 54 automated tests, including both race tests, the lock test and the tests that bypass the application to exercise
+- 56 automated tests, including both race tests, the lock test and the tests that bypass the application to exercise
   the triggers.
-- A clean strict type-check (`strict`, `noUncheckedIndexedAccess`), and CI runs the same commands on every push.
+- A clean strict type-check (`strict`, `noUncheckedIndexedAccess`). CI runs the same commands on every push to `main`
+  and on pull requests.
 - Before submitting, I reviewed the design in [docs/system-design.md](docs/system-design.md), re-ran the tests and the
   demo myself, and walked through `Scheduler.allocateAndInsert` (the critical section) and the idempotency checks, so
   that I can explain and defend every line in the video and the interview.

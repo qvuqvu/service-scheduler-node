@@ -107,7 +107,7 @@ flowchart TB
 
 | Component | Role |
 |---|---|
-| **`app.ts`** | Maps HTTP to use cases, validates input, and turns business errors into problem details with a stable `code`. Adds the trace id, logs each request and serves health checks and metrics. |
+| **`app.ts`** | Maps HTTP to use cases, validates input, and turns business errors into problem details with a stable `code`. Gives each request a trace id that every log entry carries, logs each request, and serves the liveness probe and metrics. |
 | **`Scheduler`** | Runs a booking: idempotency, reference and time checks, the serialised allocation, and suggestions on a conflict. Also availability, reading, listing and cancelling. |
 | **`allocation.ts`** | Picks a free technician and bay for an interval, or says which resource is missing; balances technician workload (fewest booked minutes first) and preserves specialists and specialised bays (fewest skills / capabilities first, keeping EV and alignment resources free for jobs that need them). Also walks a day's opening window on the grid to find bookable starts. |
 | **`calendar.ts`** | Converts between UTC and the dealership's local time, daylight saving included. |
@@ -245,7 +245,9 @@ A check-then-insert is a race: two requests can both see a bay free and both ins
    the serialised section.
 
 Retries are safe. A repeated `Idempotency-Key` returns the original appointment, and reusing a key for a different
-request returns `422`. The key is re-checked inside the transaction, so concurrent retries create one appointment.
+request returns `422`. The key is checked again inside the transaction, so a retry that waited for the lock while
+another process committed the first attempt still gets that appointment back, not a `409`. A test simulates exactly
+that.
 
 **The cost of the synchronous driver:** while a process waits for another process's write lock, its event loop is
 blocked, so it serves nothing else. With one instance this never happens. With several instances on one file, a wait
@@ -307,7 +309,7 @@ The endpoints are listed in the [README](../README.md#api).
 | Choice | Why |
 |---|---|
 | **Node.js 26, TypeScript run directly** | Node strips the types at load time, so there is no build step. `tsc` only type-checks, under `strict` and `noUncheckedIndexedAccess`. |
-| **No framework, no ORM: `node:http` and `node:sqlite`** | Zero runtime dependencies: nothing to install to run it and no supply chain to audit. Thirteen routes and a dozen queries do not need more. |
+| **No framework, no ORM: `node:http` and `node:sqlite`** | Zero runtime dependencies: nothing to install to run it and no supply chain to audit. Twelve routes and a dozen queries do not need more. |
 | **SQLite (WAL mode)** | A real, persistent, transactional database with zero setup for reviewers. `BEGIN IMMEDIATE` and triggers make the concurrency design testable. PostgreSQL is the production target. |
 | **Temporal** | Time zones and daylight saving from the platform, for opening hours and local dates. |
 | **`node:test`** | The built-in runner. Tests start the real HTTP server on a free port against a temporary database, with a controllable clock. |
@@ -323,10 +325,11 @@ The endpoints are listed in the [README](../README.md#api).
   and the insert. In a demo run on a laptop, each request took 2 to 11 ms; the slowest was the first booking, and a
   `409` with suggestions took 7 ms. The service was not load-tested. A single writer is the throughput ceiling, which
   PostgreSQL removes.
-- **Reliability:** idempotent retries, `503` with `Retry-After` when the lock cannot be had, readiness and liveness
-  probes, and problem details for unhandled errors.
+- **Reliability:** idempotent retries, `503` with `Retry-After` when the lock cannot be had, a liveness probe, problem
+  details for unhandled errors, and a request that cannot even be parsed gets a `400` instead of taking the process
+  down.
 - **Maintainability:** a pure domain with no I/O, one use-case module, typed errors with stable codes, a strict
-  type-check and 54 tests.
+  type-check and 56 tests.
 - **Security (next steps):** OIDC/JWT authentication with authorisation scoped to the caller's dealerships, and rate
   limiting on bookings. Input is already validated at the edge, bodies are capped at 64 KB, SQL is parameterised, and
   logs carry no personal data.
@@ -335,7 +338,8 @@ The endpoints are listed in the [README](../README.md#api).
 
 **Goal:** answer "can customers book, how fast, and if not, why?" without logging into a server.
 
-- **Logs:** JSON on stdout, each entry with the request's `traceId`. Business events have stable ids:
+- **Logs:** JSON on stdout. Every entry written while a request is handled carries its `traceId`, through Node's
+  `AsyncLocalStorage`, so a business event can be traced back to its request. Business events have stable ids:
   - 1001 booked
   - 1002 rejected, with the reason
   - 1003 idempotent replay
@@ -352,7 +356,8 @@ The endpoints are listed in the [README](../README.md#api).
   Labels stay low-cardinality: dealership and appointment ids go in logs instead.
 - **Correlation:** a W3C `traceparent` header is continued, so a request can be followed across services. Every
   response carries `X-Trace-Id`, and every problem response carries the same `traceId`.
-- **Health:** `/health/live` (the process is up) and `/health/ready` (the database answers).
+- **Health:** `/health/live` says the process is up. The SQLite database is inside the process, so there is no
+  separate readiness check; on PostgreSQL, a readiness probe would check the connection.
 
 | Signal | SLO or alert |
 |---|---|
