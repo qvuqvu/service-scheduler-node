@@ -21,25 +21,15 @@ import {
   type Store,
 } from './store.ts';
 
-export interface SchedulingOptions {
-  /** Notice needed before an appointment starts. */
-  readonly minimumLeadTimeMinutes: number;
-  /** How far ahead bookings are accepted. */
-  readonly bookingHorizonDays: number;
-  /** Grid for availability and suggestions. */
-  readonly slotIntervalMinutes: number;
-  /** Alternatives offered on a conflict, and how many days ahead to look for them. */
-  readonly maxSuggestions: number;
-  readonly suggestionSearchDays: number;
-}
-
-export const defaultSchedulingOptions: SchedulingOptions = {
-  minimumLeadTimeMinutes: 30,
-  bookingHorizonDays: 90,
-  slotIntervalMinutes: 15,
-  maxSuggestions: 3,
-  suggestionSearchDays: 7,
-};
+/** Notice needed before an appointment starts. */
+const LEAD_TIME_MS = 30 * MINUTE_MS;
+/** How far ahead bookings are accepted. */
+const BOOKING_HORIZON_MS = 90 * 24 * 60 * MINUTE_MS;
+/** Grid for availability and suggestions. */
+const SLOT_INTERVAL_MS = 15 * MINUTE_MS;
+/** Alternatives offered on a conflict, and how many days ahead to look for them. */
+const MAX_SUGGESTIONS = 3;
+const SUGGESTION_SEARCH_DAYS = 7;
 
 export interface BookingCommand {
   readonly dealershipId: string;
@@ -95,7 +85,6 @@ const fail = <T>(problem: Problem): Result<T> => ({ ok: false, problem });
 export interface SchedulerDependencies {
   readonly store: Store;
   readonly now: () => number;
-  readonly options: SchedulingOptions;
   readonly log: Logger;
   readonly metrics: Metrics;
 }
@@ -104,14 +93,12 @@ export interface SchedulerDependencies {
 export class Scheduler {
   private readonly store: Store;
   private readonly now: () => number;
-  private readonly options: SchedulingOptions;
   private readonly log: Logger;
   private readonly metrics: Metrics;
 
   constructor(dependencies: SchedulerDependencies) {
     this.store = dependencies.store;
     this.now = dependencies.now;
-    this.options = dependencies.options;
     this.log = dependencies.log;
     this.metrics = dependencies.metrics;
   }
@@ -173,12 +160,12 @@ export class Scheduler {
 
     const bookings = this.store.confirmedBookings(dealership.id, localDay(dealership, date));
     const now = this.now();
-    const latest = now + this.bookingHorizonMs;
+    const latest = now + BOOKING_HORIZON_MS;
     const slots = findSlots(
       window,
       serviceType.durationMinutes * MINUTE_MS,
-      this.options.slotIntervalMinutes * MINUTE_MS,
-      now + this.leadTimeMs,
+      SLOT_INTERVAL_MS,
+      now + LEAD_TIME_MS,
       technicians,
       bays,
       bookings,
@@ -225,9 +212,10 @@ export class Scheduler {
         return fail(problems.appointmentAlreadyStarted(id));
       }
 
-      this.store.cancelAppointment(id, now);
-      this.metrics.recordCancellation();
-      this.log({ level: 'info', event: events.cancelled, message: 'Appointment cancelled', appointmentId: id });
+      if (this.store.cancelAppointment(id, now)) {
+        this.metrics.recordCancellation();
+        this.log({ level: 'info', event: events.cancelled, message: 'Appointment cancelled', appointmentId: id });
+      }
       return ok(this.store.appointment(id)!);
     } catch (error) {
       if (isBusy(error)) {
@@ -235,14 +223,6 @@ export class Scheduler {
       }
       throw error;
     }
-  }
-
-  private get leadTimeMs(): number {
-    return this.options.minimumLeadTimeMinutes * MINUTE_MS;
-  }
-
-  private get bookingHorizonMs(): number {
-    return this.options.bookingHorizonDays * 24 * 60 * MINUTE_MS;
   }
 
   private bookCore(command: BookingCommand): Result<{ appointment: Appointment; replayed: boolean }> {
@@ -274,8 +254,8 @@ export class Scheduler {
     }
 
     const now = this.now();
-    const earliest = now + this.leadTimeMs;
-    const latest = now + this.bookingHorizonMs;
+    const earliest = now + LEAD_TIME_MS;
+    const latest = now + BOOKING_HORIZON_MS;
     if (command.startUtc < earliest) {
       return fail(problems.startTooSoon(dealership, earliest));
     }
@@ -406,14 +386,9 @@ export class Scheduler {
    * a qualified technician and a capable bay are free, and the vehicle has no other appointment then.
    */
   private suggestStartTimes(booking: ValidatedBooking, technicians: TechnicianCandidate[], bays: BayCandidate[]): string[] {
-    const { maxSuggestions, suggestionSearchDays, slotIntervalMinutes } = this.options;
-    if (maxSuggestions === 0) {
-      return [];
-    }
-
     const { command, dealership, serviceType, requested, earliest, latest } = booking;
     const firstDay = localDate(dealership, requested.start);
-    const lastDay = firstDay.add({ days: suggestionSearchDays - 1 });
+    const lastDay = firstDay.add({ days: SUGGESTION_SEARCH_DAYS - 1 });
     const searchWindow = timeRange(localDay(dealership, firstDay).start, localDay(dealership, lastDay).end);
     const bookings = this.store.confirmedBookings(dealership.id, searchWindow);
     const vehicleBookings = this.store.vehicleBookings(command.vehicleId, searchWindow);
@@ -429,14 +404,14 @@ export class Scheduler {
       const slots = findSlots(
         window,
         serviceType.durationMinutes * MINUTE_MS,
-        slotIntervalMinutes * MINUTE_MS,
+        SLOT_INTERVAL_MS,
         notBefore,
         technicians,
         bays,
         dayBookings,
       );
       for (const slot of slots) {
-        if (slot.start > latest || suggestions.length === maxSuggestions) {
+        if (slot.start > latest || suggestions.length === MAX_SUGGESTIONS) {
           return suggestions;
         }
         if (!vehicleBookings.some((vehicleBooking) => overlaps(vehicleBooking, slot))) {

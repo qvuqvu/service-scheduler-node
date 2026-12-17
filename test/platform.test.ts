@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
+import { connect } from 'node:net';
 import { test } from 'node:test';
 import { ids } from '../src/seed.ts';
 import { booking, read, saigon, startApi } from './helpers.ts';
 
-test('health endpoints report healthy', async () => {
+test('the liveness probe reports healthy', async () => {
   await using api = await startApi();
 
-  for (const path of ['/health/live', '/health/ready']) {
-    const response = await api.get(path);
-    assert.equal(response.status, 200, path);
-    assert.equal(await response.text(), 'Healthy');
-  }
+  const response = await api.get('/health/live');
+
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'Healthy');
 });
 
 test('error responses are problem details carrying the trace id from the response header', async () => {
@@ -28,18 +28,42 @@ test('error responses are problem details carrying the trace id from the respons
   assert.equal(problem.code, 'outside_opening_hours');
 });
 
-test('continues the caller\'s W3C trace and logs each request against it, without personal data', async () => {
+test('continues the caller\'s W3C trace, and every log entry of the request carries it, without personal data', async () => {
   await using api = await startApi();
-  const traceparent = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+  const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
 
-  const response = await api.get('/api/v1/customers', { traceparent });
+  const response = await fetch(`${api.url}/api/v1/appointments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', traceparent: `00-${traceId}-00f067aa0ba902b7-01` },
+    body: JSON.stringify(booking(ids.oilChange, saigon(15, 9))),
+  });
 
-  assert.equal(response.headers.get('x-trace-id'), '4bf92f3577b34da6a3ce929d0e0e4736');
-  await api.book(booking(ids.oilChange, saigon(15, 9)));
-  assert.ok(api.logs.some((entry) => entry.message === 'HTTP request' && entry.traceId === '4bf92f3577b34da6a3ce929d0e0e4736'));
-  assert.ok(api.logs.some((entry) => entry.event === 1001));
-  const logged = JSON.stringify(api.logs);
-  assert.doesNotMatch(logged, /Pham Quoc Huy|huy\.pham@example\.com|RLLVF8AE5RH000101/);
+  assert.equal(response.status, 201);
+  assert.equal(response.headers.get('x-trace-id'), traceId);
+  assert.deepEqual(
+    api.logs.map((entry) => [entry.event ?? entry.message, entry.traceId]),
+    [
+      [1001, traceId],
+      ['HTTP request', traceId],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(api.logs), /Pham Quoc Huy|huy\.pham@example\.com|RLLVF8AE5RH000101/);
+});
+
+test('a request target that is not a valid URL gets a 400, and the server keeps serving', async () => {
+  await using api = await startApi();
+  const { port } = new URL(api.url);
+
+  const reply = await new Promise<string>((resolve, reject) => {
+    let received = '';
+    const socket = connect(Number(port), '127.0.0.1', () => {
+      socket.end('GET //host:99999/x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+    });
+    socket.on('data', (chunk) => (received += chunk.toString())).on('end', () => resolve(received)).on('error', reject);
+  });
+
+  assert.match(reply, /^HTTP\/1\.1 400 /);
+  assert.equal((await api.get('/health/live')).status, 200);
 });
 
 test('the metrics endpoint exposes booking outcomes', async () => {

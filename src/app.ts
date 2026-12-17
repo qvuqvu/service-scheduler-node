@@ -1,21 +1,20 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { toLocalIso } from './domain/calendar.ts';
 import { MINUTE_MS } from './domain/time.ts';
 import { jsonLogger, Metrics, type Logger } from './observability.ts';
 import { problems, type Problem } from './problems.ts';
-import { defaultSchedulingOptions, Scheduler, type BookingCommand, type Result, type SchedulingOptions } from './scheduler.ts';
+import { Scheduler, type BookingCommand, type Result } from './scheduler.ts';
 import { Store, type Appointment, type AppointmentStatus } from './store.ts';
 
 export interface AppOptions {
-  /** SQLite file. It is created, migrated and (by default) seeded with the sample data on first use. */
+  /** SQLite file. It is created with the schema and the sample data on first use. */
   readonly dbPath: string;
   /** The clock; tests pass a fixed one. */
   readonly now?: () => number;
   readonly log?: Logger;
-  readonly seed?: boolean;
   readonly busyTimeoutMs?: number;
-  readonly scheduling?: Partial<SchedulingOptions>;
 }
 
 export interface App {
@@ -49,16 +48,18 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_NOTES_LENGTH = 500;
 
 export function createApp(options: AppOptions): App {
-  const store = new Store(options.dbPath, { seed: options.seed ?? true, busyTimeoutMs: options.busyTimeoutMs });
-  const log = options.log ?? jsonLogger;
+  const store = new Store(options.dbPath, options.busyTimeoutMs);
+  const traces = new AsyncLocalStorage<string>();
+  const writeLog = options.log ?? jsonLogger;
+  // Everything logged while a request is handled carries its trace id, the business events included.
+  const log: Logger = (entry) => {
+    const traceId = traces.getStore();
+    writeLog(traceId === undefined ? entry : { ...entry, traceId });
+  };
+  const logError = (error: unknown) =>
+    log({ level: 'error', message: 'Unhandled exception', error: error instanceof Error ? error.stack : String(error) });
   const metrics = new Metrics();
-  const scheduler = new Scheduler({
-    store,
-    now: options.now ?? Date.now,
-    options: { ...defaultSchedulingOptions, ...options.scheduling },
-    log,
-    metrics,
-  });
+  const scheduler = new Scheduler({ store, now: options.now ?? Date.now, log, metrics });
 
   const routes: [method: string, path: RegExp, handler: Handler][] = [
     ['POST', /^\/api\/v1\/appointments$/, ({ request }) => book(request)],
@@ -71,8 +72,7 @@ export function createApp(options: AppOptions): App {
     ['GET', new RegExp(`^/api/v1/dealerships/${ID}/service-bays$`), ({ params }) => ofDealership(id(params), (dealershipId) => store.serviceBays(dealershipId))],
     ['GET', /^\/api\/v1\/service-types$/, () => ok(store.serviceTypes())],
     ['GET', /^\/api\/v1\/customers$/, () => ok(store.customers())],
-    ['GET', /^\/health\/live$/, () => plainText(200, 'Healthy')],
-    ['GET', /^\/health\/ready$/, () => (store.isReady() ? plainText(200, 'Healthy') : plainText(503, 'Unhealthy'))],
+    ['GET', /^\/health\/live$/, () => ({ status: 200, text: 'Healthy', headers: { 'Content-Type': 'text/plain; charset=utf-8' } })],
     ['GET', /^\/metrics$/, () => ({ status: 200, text: metrics.render(), headers: { 'Content-Type': 'text/plain; version=0.0.4' } })],
   ];
 
@@ -135,15 +135,15 @@ export function createApp(options: AppOptions): App {
       : { status: 404, problem: problems.notFound('dealership', dealershipId, 404) };
   }
 
-  async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  async function handle(request: IncomingMessage, response: ServerResponse, traceId: string): Promise<void> {
     const started = performance.now();
-    const traceId = traceIdOf(request);
-    const url = new URL(request.url ?? '/', 'http://localhost');
+    // A request target such as "//host:99999/x" is not a valid URL. URL.parse returns null for it instead of throwing.
+    const url = URL.parse(request.url ?? '/', 'http://localhost');
     let reply: Reply;
     try {
-      reply = await route(request, url);
+      reply = url ? await route(request, url) : invalid({ path: ['The request target must be a path.'] });
     } catch (error) {
-      log({ level: 'error', message: 'Unhandled exception', traceId, error: error instanceof Error ? error.stack : String(error) });
+      logError(error);
       reply = {
         status: 500,
         problem: { status: 500, code: 'internal_error', title: 'Something went wrong', detail: 'Quote the traceId when you report this.' },
@@ -151,15 +151,15 @@ export function createApp(options: AppOptions): App {
     }
 
     write(response, reply, traceId);
-    if (!url.pathname.startsWith('/health/') && url.pathname !== '/metrics') {
+    const path = url?.pathname ?? request.url;
+    if (!path?.startsWith('/health/') && path !== '/metrics') {
       log({
         level: reply.status >= 500 ? 'error' : 'info',
         message: 'HTTP request',
         method: request.method,
-        path: url.pathname,
+        path,
         status: reply.status,
         durationMs: Math.round((performance.now() - started) * 10) / 10,
-        traceId,
       });
     }
   }
@@ -185,7 +185,14 @@ export function createApp(options: AppOptions): App {
   }
 
   const server = createServer((request, response) => {
-    void handle(request, response);
+    const traceId = traceIdOf(request);
+    traces.run(traceId, () => {
+      // The last line of defence: whatever throws, the process keeps serving other requests.
+      handle(request, response, traceId).catch((error: unknown) => {
+        logError(error);
+        response.destroy();
+      });
+    });
   });
 
   return {
@@ -204,10 +211,6 @@ export function createApp(options: AppOptions): App {
 
 function ok(body: unknown): Reply {
   return { status: 200, body };
-}
-
-function plainText(status: number, text: string): Reply {
-  return { status, text, headers: { 'Content-Type': 'text/plain; charset=utf-8' } };
 }
 
 function invalid(errors: Record<string, string[]>): Reply {

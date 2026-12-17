@@ -41,6 +41,24 @@ test('concurrent retries with the same key create exactly one appointment', asyn
   assert.equal(countAppointments(api), 1);
 });
 
+test('a retry is replayed even when another process commits the first request just before it takes the lock', async () => {
+  await using api = await startApi();
+  const { store } = api.app;
+  const findByKey = store.appointmentByIdempotencyKey.bind(store);
+  // The key lookup before the transaction misses, as it would if another process committed the first request between
+  // that lookup and this request's BEGIN IMMEDIATE. Only the re-check inside the transaction can find it.
+  store.appointmentByIdempotencyKey = (customerId, key) => (store.db.isTransaction ? findByKey(customerId, key) : undefined);
+  const request = booking(ids.oilChange, saigon(15, 9));
+
+  const first = await api.book(request, 'booking-123');
+  const retry = await api.book(request, 'booking-123');
+
+  assert.equal(retry.status, 201);
+  assert.equal(retry.headers.get('idempotent-replayed'), 'true');
+  assert.equal((await read(retry)).id, (await read(first)).id);
+  assert.equal(countAppointments(api), 1);
+});
+
 test('the same key from different customers does not collide', async () => {
   await using api = await startApi();
 

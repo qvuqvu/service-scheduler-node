@@ -35,7 +35,7 @@ export interface TestApi extends AsyncDisposable {
   readonly logs: LogEntry[];
   advance(minutes: number): void;
   book(body: unknown, idempotencyKey?: string): Promise<Response>;
-  get(path: string, headers?: Record<string, string>): Promise<Response>;
+  get(path: string): Promise<Response>;
   post(path: string): Promise<Response>;
 }
 
@@ -58,7 +58,7 @@ export async function startApi(options: Partial<AppOptions> = {}): Promise<TestA
       now += minutes * 60_000;
     },
     book: (body, idempotencyKey) => bookAt(url, body, idempotencyKey),
-    get: (path, headers) => fetch(url + path, { headers }),
+    get: (path) => fetch(url + path),
     post: (path) => fetch(url + path, { method: 'POST' }),
     async [Symbol.asyncDispose]() {
       await app.close();

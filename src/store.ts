@@ -152,7 +152,6 @@ const SCHEMA = `
   CREATE INDEX ix_appointments_technician_start ON appointments (technician_id, start_utc);
   CREATE INDEX ix_appointments_bay_start ON appointments (service_bay_id, start_utc);
   CREATE INDEX ix_appointments_vehicle_start ON appointments (vehicle_id, start_utc);
-  CREATE INDEX ix_appointments_customer ON appointments (customer_id);
   CREATE UNIQUE INDEX ux_appointments_idempotency_key ON appointments (customer_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
@@ -188,23 +187,19 @@ const APPOINTMENT_SELECT = `
 
 type Row = Record<string, SQLOutputValue>;
 
-export interface StoreOptions {
-  /** Load the sample data into an empty database. */
-  readonly seed?: boolean;
-  /** How long a writer waits for another process to release the write lock before giving up. */
-  readonly busyTimeoutMs?: number;
-}
-
 export class Store {
   readonly db: DatabaseSync;
 
-  constructor(path: string, options: StoreOptions = {}) {
-    if (path !== ':memory:') {
-      mkdirSync(dirname(path), { recursive: true });
-    }
-    this.db = new DatabaseSync(path, { timeout: options.busyTimeoutMs ?? 5000 });
+  /**
+   * Opens the database file, creating it with the schema and the sample data when it is new. `busyTimeoutMs` is how
+   * long a writer waits for another process to release the write lock before giving up.
+   */
+  constructor(path: string, busyTimeoutMs = 5000) {
+    mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path, { timeout: busyTimeoutMs });
     this.db.exec('PRAGMA journal_mode = WAL');
-    this.migrate(options.seed ?? true);
+    this.db.exec('PRAGMA foreign_keys = ON');
+    this.migrate();
   }
 
   close(): void {
@@ -223,14 +218,6 @@ export class Store {
   rollbackIfActive(): void {
     if (this.db.isTransaction) {
       this.db.exec('ROLLBACK');
-    }
-  }
-
-  isReady(): boolean {
-    try {
-      return this.db.prepare('SELECT 1 AS ok').get()?.['ok'] === 1;
-    } catch {
-      return false;
     }
   }
 
@@ -364,21 +351,21 @@ export class Store {
       .run({ ...appointment });
   }
 
-  /** Cancels a confirmed appointment. Cancelling one that is already cancelled changes nothing. */
-  cancelAppointment(id: string, now: number): void {
-    this.db
+  /** Cancels a confirmed appointment. Returns true if it transitioned to Cancelled, false if already cancelled. */
+  cancelAppointment(id: string, now: number): boolean {
+    const result = this.db
       .prepare(`UPDATE appointments SET status = 'Cancelled', cancelled_at_utc = :now WHERE id = :id AND status = 'Confirmed'`)
       .run({ id, now });
+    return Number(result.changes) > 0;
   }
 
-  private migrate(seed: boolean): void {
+  /** Gives a new database the schema and the sample data, under the write lock so two processes cannot both do it. */
+  private migrate(): void {
     this.beginImmediate();
     try {
       if (this.db.prepare('PRAGMA user_version').get()?.['user_version'] === 0) {
         this.db.exec(SCHEMA);
         this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-      }
-      if (seed && this.db.prepare('SELECT COUNT(*) AS n FROM dealerships').get()?.['n'] === 0) {
         addSampleData(this.db);
       }
       this.commit();
